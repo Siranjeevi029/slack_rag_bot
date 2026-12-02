@@ -139,6 +139,29 @@ def history(channel):
                     yield reply
 
 
+def first_human_message(channel, bot_user):
+    def human_text(m):
+        return (m.get("type") == "message" and m.get("user") and m["user"] != bot_user
+                and not m.get("bot_id") and m.get("subtype") in (None, "me_message", "file_share", "thread_broadcast")
+                and bool(m.get("text", "").strip()))
+
+    first = None
+    threads = []
+    for msg in messages("conversations.history", channel):
+        if human_text(msg) and (first is None or msg["ts"] < first["ts"]):
+            first = msg
+        if msg.get("reply_count") and msg.get("thread_ts", msg["ts"]) == msg["ts"]:
+            threads.append(msg["ts"])
+    # Replies are always newer than their parent. Only older roots can change the answer.
+    for root in sorted(threads):
+        if first and root >= first["ts"]:
+            break
+        for msg in messages("conversations.replies", channel, ts=root):
+            if human_text(msg) and (first is None or msg["ts"] < first["ts"]):
+                first = msg
+    return first
+
+
 def point_id(team, channel, ts):
     return str(uuid5(NAMESPACE_URL, f"slack:{team}:{channel}:{ts}"))
 

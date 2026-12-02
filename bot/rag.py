@@ -8,6 +8,14 @@ from bot import config, store
 from bot.llm import generate
 
 IST = timezone(timedelta(hours=5, minutes=30))
+FIRST_POST = re.compile(
+    r"\bwho\s+(?:(?P<verb>texted|messaged|posted|spoke|wrote|typed|tested)\s+(?:here\s+)?first"
+    r"|(?:sent|posted|wrote)\s+the\s+(?:very\s+)?(?:first|earliest)\s+(?:text|message|post)"
+    r"|was\s+(?:the\s+)?first\s+(?:person\s+)?to\s+(?:text|post|message|write))"
+    r"(?:\s+(?:here|in\s+(?:(?:this|the)\s+)?channel))*"
+    r"(?:[,;]?\s+(?:and\s+)?(?:include|show|give|with)\s+(?:the\s+|a\s+)?(?:source|link))?[?!. ]*$",
+    re.I,
+)
 
 
 def load_prompts():
@@ -27,6 +35,18 @@ class RAGBot:
             channel = config.CHANNELS[0]
         if channel not in config.CHANNELS:
             return "Ask me in one of the indexed channels."
+        first_post = FIRST_POST.search(question.strip())
+        if first_post:
+            msg = store.first_human_message(channel, self.identity["user_id"])
+            if msg is None:
+                return "I couldn’t find a message from a person in the channel history I can see."
+            when = datetime.fromtimestamp(float(msg["ts"]), IST).strftime("%d %b %Y at %H:%M:%S IST")
+            author = store.display_name(msg["user"])
+            link = self.identity["url"].rstrip("/") + f"/archives/{channel}/p" + msg["ts"].replace(".", "")
+            answer = f"{author} sent the first message I can see in this channel on {when}. <{link}|Original message>"
+            if (first_post["verb"] or "").lower() == "tested":
+                return f"If you meant who texted first, {answer} If you meant a test, which one?"
+            return answer
         query = f"{question}\n{thread_text[-800:]}" if thread_text else question
         rows = store.live_evidence(self.model, self.identity["team_id"], channel, query,
                                    self.identity["url"], self.identity["user_id"])
