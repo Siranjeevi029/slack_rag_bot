@@ -11,16 +11,19 @@ Thread "tracking" is stateless: fetch the thread and check whether the bot's own
 user id appears in it. The thread itself is the memory (stored in Slack).
 """
 import re
+import logging
+from concurrent.futures import ThreadPoolExecutor
 
 from slack_bolt import App
 from slack_bolt.adapter.socket_mode import SocketModeHandler
 
-from bot import config
+from bot import config, store
 from bot.rag import RAGBot
 
-app = App(token=config.SLACK_BOT_TOKEN)
-bot = RAGBot()  # load tree once at startup
-BOT_USER_ID = app.client.auth_test()["user_id"]
+app = App(token=config.SLACK_BOT_TOKEN, listener_executor=ThreadPoolExecutor(max_workers=1))
+identity = app.client.auth_test()
+bot = RAGBot(identity)
+BOT_USER_ID = identity["user_id"]
 
 MENTION_RE = re.compile(r"<@[A-Z0-9]+>")
 _name_cache: dict[str, str] = {}
@@ -65,20 +68,23 @@ def _format_thread(client, messages: list) -> str:
     return "\n".join(lines)
 
 
-def _reply(text: str, thread_text: str | None = None, client=None) -> str:
+def _reply(text: str, channel: str, thread_text: str | None = None, client=None) -> str:
     q = _resolve(client, text) if client else _clean(text)
     if not q and not thread_text:
         return "Ask me something about the channel history. e.g. *what blogs are pending?*"
     try:
-        return bot.ask(q, thread_text=thread_text)
+        return bot.ask(q, thread_text=thread_text, channel=channel)
     except Exception as e:  # noqa: BLE001
-        return f"Error answering: {e}"
+        logging.warning("Retrieval failed (%s)", type(e).__name__)
+        return "I couldn't retrieve the channel history right now."
 
 
 def _send(say, text: str, thread_ts: str | None = None) -> None:
     """Send answer, splitting into chunks if > 3900 chars to avoid Slack limits."""
     limit = 3900
-    kwargs = {"thread_ts": thread_ts} if thread_ts else {}
+    kwargs = {"unfurl_links": False, "unfurl_media": False}
+    if thread_ts:
+        kwargs["thread_ts"] = thread_ts
     if len(text) <= limit:
         say(text=text, **kwargs)
         return
@@ -106,9 +112,9 @@ def _send(say, text: str, thread_ts: str | None = None) -> None:
 
 
 def _reply_in_thread(client, channel: str, thread_ts: str, text: str, say):
-    replies = client.conversations_replies(channel=channel, ts=thread_ts).get("messages", [])
+    replies = store.messages("conversations.replies", channel, ts=thread_ts)
     thread_text = _format_thread(client, replies)
-    _send(say, _reply(text, thread_text=thread_text, client=client), thread_ts=thread_ts)
+    _send(say, _reply(text, channel, thread_text=thread_text, client=client), thread_ts=thread_ts)
 
 
 def _bot_ids(context) -> set:
@@ -121,18 +127,45 @@ def _bot_ids(context) -> set:
 
 @app.event("app_mention")
 def on_mention(event, say, client):
-    print(f"[app_mention] channel={event.get('channel')} thread={event.get('thread_ts')}")
     channel = event["channel"]
+    if channel not in config.CHANNELS:
+        _send(say, "Ask me in one of the indexed channels.", thread_ts=event["ts"])
+        return
     thread_ts = event.get("thread_ts")
     if thread_ts:
         _reply_in_thread(client, channel, thread_ts, event.get("text", ""), say)
     else:
-        _send(say, _reply(event.get("text", ""), client=client), thread_ts=event["ts"])
+        _send(say, _reply(event.get("text", ""), channel, client=client), thread_ts=event["ts"])
+
+
+def _member(client, channel, user):
+    cursor = ""
+    while True:
+        response = client.conversations_members(channel=channel, cursor=cursor, limit=200)
+        if user in response["members"]:
+            return True
+        cursor = response.get("response_metadata", {}).get("next_cursor")
+        if not cursor:
+            return False
 
 
 @app.event("message")
 def on_message(event, say, client, context):
-    # ignore bot/system messages, edits, joins, file-shares, etc.
+    channel = event["channel"]
+    if channel in config.CHANNELS:
+        subtype = event.get("subtype")
+        if subtype == "message_deleted":
+            store.remove_message(identity["team_id"], channel, event["deleted_ts"])
+            return
+        message = event["message"] if subtype == "message_changed" else event
+        if store.indexable_message(message, BOT_USER_ID):
+            store.upsert_batch(bot.model, identity["team_id"], channel, [message])
+        elif subtype == "message_changed":
+            store.remove_message(identity["team_id"], channel, message["ts"])
+        if subtype == "message_changed":
+            return
+    elif event.get("channel_type") != "im":
+        return
     if event.get("bot_id") or event.get("subtype"):
         return
     bot_ids = _bot_ids(context)
@@ -141,24 +174,26 @@ def on_message(event, say, client, context):
         return
 
     text = event.get("text", "")
-    print(f"[message] user={user} thread={event.get('thread_ts')} text={text[:50]!r}")
 
     # Mentions are handled by the app_mention event -> avoid double reply
-    if any(f"<@{bid}>" in text for bid in bot_ids):
+    if event.get("channel_type") != "im" and any(f"<@{bid}>" in text for bid in bot_ids):
         return
 
     # Direct message -> always answer
     if event.get("channel_type") == "im":
-        _send(say, _reply(text, client=client))
+        if len(config.CHANNELS) == 1 and _member(client, config.CHANNELS[0], user):
+            _send(say, _reply(text, config.CHANNELS[0], client=client))
+        else:
+            _send(say, "Ask me in the indexed channel you want to search.")
         return
 
     # Non-mention reply in a thread -> answer only if bot already participated
     thread_ts = event.get("thread_ts")
     if thread_ts:
-        replies = client.conversations_replies(channel=event["channel"], ts=thread_ts).get("messages", [])
+        replies = list(store.messages("conversations.replies", channel, ts=thread_ts))
         if any(m.get("user") in bot_ids for m in replies):
             thread_text = _format_thread(client, replies)
-            _send(say, _reply(text, thread_text=thread_text, client=client), thread_ts=thread_ts)
+            _send(say, _reply(text, channel, thread_text=thread_text, client=client), thread_ts=thread_ts)
 
 
 def main():

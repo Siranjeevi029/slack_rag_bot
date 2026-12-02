@@ -1,0 +1,11 @@
+[Unit]
+Description=Backfill Slack history on startup and daily
+
+[Timer]
+OnActiveSec=15s
+OnCalendar=daily
+Persistent=true
+Unit=slack-rag-sync.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,14 @@
+name: siran-slack-rag
+services:
+  qdrant:
+    image: qdrant/qdrant:v1.19.1
+    restart: unless-stopped
+    cpus: 1.0
+    environment:
+      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:?Set a random local Qdrant API key}
+      QDRANT__STORAGE__PERFORMANCE__MAX_SEARCH_THREADS: 1
+      QDRANT__STORAGE__OPTIMIZERS__MAX_OPTIMIZATION_THREADS: 1
+    ports:
+      - "127.0.0.1:${QDRANT_PORT:-16333}:6333"
+    volumes:
+      - ./data/qdrant:/qdrant/storage

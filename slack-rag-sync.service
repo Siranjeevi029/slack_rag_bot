@@ -1,0 +1,12 @@
+[Unit]
+Description=Reconcile the Slack history visible to the channel assistant
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/siran/slack_rag_bot
+Environment=OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 RAYON_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false
+ExecCondition=%h/siran/slack_rag_bot/.venv/bin/python -c "from bot import config; import sys; sys.exit(0 if config.SLACK_BOT_TOKEN and config.CHANNELS else 1)"
+ExecStart=/bin/sh %h/siran/slack_rag_bot/run-service.sh update
+UMask=0077
+CPUQuota=100%

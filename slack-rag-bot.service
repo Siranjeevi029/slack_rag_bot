@@ -1,0 +1,18 @@
+[Unit]
+Description=Slack channel history assistant
+After=network-online.target
+Wants=slack-rag-sync.timer
+
+[Service]
+WorkingDirectory=%h/siran/slack_rag_bot
+Environment=OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 RAYON_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false
+ExecCondition=%h/siran/slack_rag_bot/.venv/bin/python -c "from bot import config; import sys; sys.exit(0 if config.SLACK_BOT_TOKEN and config.SLACK_APP_TOKEN else 1)"
+ExecStart=/bin/sh %h/siran/slack_rag_bot/run-service.sh app
+ExecStartPost=/usr/bin/systemctl --user --no-block start slack-rag-sync.service
+UMask=0077
+CPUQuota=100%
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=default.target

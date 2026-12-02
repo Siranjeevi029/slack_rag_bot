@@ -1,98 +1,24 @@
-# Slack Channel RAG Bot
+# Slack channel history assistant
 
-Scrapes a Slack channel's full history, indexes it with **PageIndex**
-(vectorless, reasoning-based RAG), and answers questions in Slack via **Gemini 2.5 Flash**.
+The bot uses Qdrant BM25 and local CPU embeddings from BGE-small-en-v1.5. It searches within the channel where it was mentioned, reads current messages from Slack and links to its sources. The default answer model is Zyphra ZAYA1-8B. With no model key, the bot returns matching excerpts. To opt into Gemini Flash-Lite, set `LLM_PROVIDER=gemini` and `GEMINI_API_KEY`.
 
-## Architecture
+## Server setup
 
-```
-Slack channel ──scrape──▶ data/messages.md ──PageIndex(Gemini)──▶ tree (workspace)
-                                                                        │
-@mention / DM ──▶ RAGBot: SELECT day-nodes ─▶ fetch text ─▶ Gemini answers ─▶ reply in thread
-```
+The sparkml deployment uses `LLM_PROVIDER=cloudflare` and `CLOUDFLARE_MODEL=@cf/zai-org/glm-4.7-flash`. Set `CLOUDFLARE_ACCOUNT_ID` and a scoped `CLOUDFLARE_API_TOKEN` for Workers AI. The bot sends retrieved excerpts to the selected model. The Workers Free plan stops inference when its daily allocation runs out. Retrieval continues to return source messages.
 
-## Stack
+Run from the repository on the server. Create a private `.env` from `.env.example`. Set a random `QDRANT_API_KEY` and configure the Slack tokens. Use `SLACK_CHANNEL_ID` for one channel ID or several comma-separated channel IDs. Install the internal Slack app from `slack-manifest.json`, make an app-level token with `connections:write`, and invite the bot to the selected channels.
 
-| Part            | Tool                                          |
-|-----------------|-----------------------------------------------|
-| Scrape + bot    | `slack-bolt` (Socket Mode)                    |
-| Index / RAG     | PageIndex (cloned in `PageIndex/`)            |
-| LLM             | Gemini 2.5 Flash via litellm (up to 16 keys) |
-| Key rotation    | `bot/llm.py` — rotates all keys, retries 503 |
-
-## Setup
-
-```powershell
-py -3.11 -m venv .venv
-.venv\Scripts\python.exe -m pip install litellm pymupdf PyPDF2 pyyaml slack-bolt websocket-client
-git clone https://github.com/VectifyAI/PageIndex.git
+```sh
+umask 077
+mkdir -p data logs
+docker compose up -d qdrant
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+.venv/bin/python -m bot.store prepare
+.venv/bin/python -m bot.index
+.venv/bin/python -m bot.app
 ```
 
-### `.env` required keys
+Qdrant binds to loopback. Models, vectors and logs are local to this checkout. History and thread backfill page through Slack's available records. Re-running `bot.update` checks for missed messages and skips embedding unchanged revisions. The listener indexes new messages, updates edits and removes deletions while connected. It reads live Slack text before returning sources. In a DM, the bot checks membership before searching a single configured channel. For multiple channels, ask in the relevant channel.
 
-```
-SLACK_BOT_TOKEN=xoxb-...          # slack_rag_bot token
-SLACK_APP_TOKEN=xapp-...          # for Socket Mode
-SLACK_CHANNEL_ID=C...             # target channel
-SCRAPE_BOT_TOKEN=xoxb-...        # bot that is a member of the channel
-
-GEMINI_API_KEY_1=AIza...
-GEMINI_API_KEY_2=AIza...
-# ... up to GEMINI_API_KEY_16
-```
-
-## Commands
-
-```powershell
-# Full initial scrape + index (first time only)
-.venv\Scripts\python.exe -m bot.scrape
-.venv\Scripts\python.exe -m bot.index
-
-# Incremental update (new messages only, carries forward old summaries)
-.venv\Scripts\python.exe -m bot.update
-
-# Test RAG in terminal
-.venv\Scripts\python.exe -m bot.rag
-
-# Run live Slack bot
-.venv\Scripts\python.exe -m bot.app
-```
-
-## Bot behaviour
-
-- `@mention` in channel → replies in a new thread
-- Any reply in a thread the bot participated in → bot responds (no mention needed)
-- DM → always replies
-- Thread context passed to Gemini for follow-up awareness
-- IST timezone awareness — resolves "today", "yesterday", "20 days ago"
-
-## Prompts (editable, no code change needed)
-
-| File | Purpose |
-|------|---------|
-| `codex_prompt.txt` | SELECT (node routing) + ANSWER + ANSWER_THREAD |
-| `node_summarizer.txt` | Summary prompt used during indexing |
-
-## Incremental update flow
-
-```
-bot.update:
-  1. Fetch only new messages since last_scrape_ts
-  2. Append to messages.md (correct day sections)
-  3. Fix unclosed code fences
-  4. Rebuild tree (Phase 1 — pure parsing, seconds)
-  5. Migrate summaries from old tree (unchanged nodes = 0 Gemini calls)
-  6. Fill summaries for new/changed days only
-  7. Save new doc_id + last_scrape_ts
-```
-
-## Key rotation
-
-All 16 Gemini keys rotated automatically on TPM/RPM/503 errors.
-Saves per-node during indexing — safe to stop and resume anytime.
-
-## Notes
-
-- `bot.index` skip-existing logic: re-running is safe, already-summarised nodes are skipped
-- messages.md grouped by IST day (one PageIndex node per day)
-- Unclosed code fence bug in Slack messages auto-fixed during scrape and update
+On sparkml, the installed user services run the listener and backfill under the shared CPU guard. After supplying the Slack settings in `~/siran/slack_rag_bot/.env`, run `systemctl --user restart slack-rag-bot`. Startup triggers backfill and the timer repeats it daily. A completed scan removes indexed messages that have disappeared from Slack. Check a specific channel in the terminal with `.venv/bin/python -m bot.store search CHANNEL_ID 'question'`.
