@@ -8,6 +8,11 @@ from bot import config, store
 from bot.llm import generate
 
 IST = timezone(timedelta(hours=5, minutes=30))
+ASSISTANT_RECALL = re.compile(
+    r"\b(?:did|have|had)\s+(?:you|(?:the |slack history )?(?:bot|assistant))\s+(?:(?:previously|earlier)\s+)?"
+    r"(?:say|said|tell|told|reply|replied|answer|answered|suggest|suggested|recommend|recommended|mention|mentioned)\b"
+    r"|\b(?:you|the bot|the assistant)\s+(?:(?:previously|earlier)\s+)?(?:said|told|replied|answered|suggested|recommended|mentioned)\b"
+    r"|\byour\s+(?:(?:last|earlier|previous|original)\s+)?(?:reply|answer|suggestion|recommendation)\b", re.I)
 FIRST_POST = re.compile(
     r"\bwho\s+(?:(?P<verb>texted|messaged|posted|spoke|wrote|typed|tested)\s+(?:here\s+)?first"
     r"|(?:sent|posted|wrote)\s+the\s+(?:very\s+)?(?:first|earliest)\s+(?:text|message|post)"
@@ -30,7 +35,7 @@ class RAGBot:
         self.prompts = load_prompts()
         store.prepare()
 
-    def ask(self, question, thread_text=None, *, channel=None):
+    def ask(self, question, thread_text=None, *, channel=None, current_ts=None, asker=None):
         if channel is None and len(config.CHANNELS) == 1:
             channel = config.CHANNELS[0]
         if channel not in config.CHANNELS:
@@ -48,21 +53,32 @@ class RAGBot:
                 return f"If you meant who texted first, {answer} If you meant a test, which one?"
             return answer
         query = f"{question}\n{thread_text[-800:]}" if thread_text else question
-        rows = store.live_evidence(self.model, self.identity["team_id"], channel, query,
-                                   self.identity["url"], self.identity["user_id"])
+        preferred = "assistant" if ASSISTANT_RECALL.search(question) else "human"
+        rows = store.live_evidence(self.model, self.identity, channel, query,
+                                   current_ts=current_ts, preferred_role=preferred)
         if not rows and not thread_text:
             return "I couldn't find a matching message in this channel."
+        if preferred == "assistant":
+            rows.sort(key=lambda row: (row["role"] != "assistant", not row["matched"]))
         sources = []
         for i, row in enumerate(rows, 1):
             when = datetime.fromtimestamp(float(row["ts"]), IST).strftime("%Y-%m-%d %H:%M IST")
-            sources.append(f"[S{i}] {when} {store.display_name(row['author'])}: {row['text'][:3000]}")
+            body = store.evidence_text(row["text"], row["role"])
+            sources.append(f"[S{i}] {when} {store.speaker_label(row['role'], row['author'])}: {body[:3000]}")
         context = "\n".join(sources)[:32000]
         now = datetime.now(IST).strftime("%Y-%m-%d %H:%M IST (%A)")
+        if asker:
+            question = f"{asker} asks: {question}"
         if thread_text:
             prompt = self.prompts["ANSWER_THREAD"].format(channel_context=context, thread=thread_text[-8000:],
                                                          question=question, current_datetime=now)
         else:
             prompt = self.prompts["ANSWER"].format(context=context, question=question, current_datetime=now)
+        if preferred == "assistant":
+            prompt += ("\nThe user is asking about a prior assistant reply. Answer in first person "
+                       "(for example, 'I said ...') and cite the message you wrote. A human source can "
+                       "clarify or correct that reply, but cannot establish what you said. If there is "
+                       "no relevant assistant reply, say so.")
         try:
             answer = generate(prompt)
         except (URLError, TimeoutError, ValueError, KeyError, IndexError) as exc:
@@ -71,9 +87,9 @@ class RAGBot:
         if not answer:
             if not rows:
                 return "The answer model is unavailable and I couldn't find a matching source."
-            matches = sorted(rows, key=lambda row: not row["matched"])[:4]
+            matches = sorted(rows, key=lambda row: (not row["matched"], row["role"] != preferred))[:4]
             return "Matching Slack messages:\n" + "\n".join(
-                f"• <{r['url']}|Source> {store.display_name(r['author'])}: {r['text'][:300]}" for r in matches)
+                f"• <{r['url']}|Source> {store.speaker_label(r['role'], r['author'])}: {r['text'][:300]}" for r in matches)
         def cite(match):
             n = int(match.group(1))
             if 1 <= n <= len(rows) and f"[S{n}]" in context:
@@ -81,7 +97,7 @@ class RAGBot:
             return ""
         answer = re.sub(r"\[S(\d+)\]", cite, answer)
         if rows and not any(row["url"] in answer for row in rows):
-            best = next((row for row in rows if row["matched"]), rows[0])
+            best = min(rows, key=lambda row: (not row["matched"], row["role"] != preferred))
             answer += f"\n<{best['url']}|Retrieved Slack thread>"
         return answer
 

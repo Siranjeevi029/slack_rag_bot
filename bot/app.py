@@ -20,7 +20,9 @@ from slack_bolt.adapter.socket_mode import SocketModeHandler
 from bot import config, store
 from bot.rag import RAGBot
 
-app = App(token=config.SLACK_BOT_TOKEN, listener_executor=ThreadPoolExecutor(max_workers=1))
+# Own message events must reach the indexer. Reply handlers below accept only human input.
+app = App(token=config.SLACK_BOT_TOKEN, ignoring_self_events_enabled=False,
+          listener_executor=ThreadPoolExecutor(max_workers=1))
 identity = app.client.auth_test()
 bot = RAGBot(identity)
 BOT_USER_ID = identity["user_id"]
@@ -57,23 +59,26 @@ def _resolve(client, text: str) -> str:
     return MENTION_RE.sub(replacer, text or "").strip()
 
 
-def _format_thread(client, messages: list) -> str:
+def _format_thread(client, messages, current_ts) -> str:
     lines = []
     for m in messages:
-        if m.get("subtype"):
+        if not store.indexable_message(m) or m["ts"] == current_ts:
             continue
-        body = _resolve(client, m.get("text", ""))
+        role, author = store.speaker(m, identity)
+        body = _resolve(client, store.evidence_text(m["text"], role))
         if body:
-            lines.append(f"{_name(client, m.get('user', ''))}: {body}")
+            lines.append(f"{store.speaker_label(role, author)}: {body}")
     return "\n".join(lines)
 
 
-def _reply(text: str, channel: str, thread_text: str | None = None, client=None) -> str:
+def _reply(event, channel: str, thread_text: str | None = None, client=None) -> str:
+    text = event.get("text", "")
     q = _resolve(client, text) if client else _clean(text)
     if not q and not thread_text:
         return "Ask me something about the channel history. e.g. *what blogs are pending?*"
     try:
-        return bot.ask(q, thread_text=thread_text, channel=channel)
+        return bot.ask(q, thread_text=thread_text, channel=channel, current_ts=event["ts"],
+                       asker=store.display_name(event["user"]))
     except Exception as e:  # noqa: BLE001
         logging.warning("Retrieval failed (%s)", type(e).__name__)
         return "I couldn't retrieve the channel history right now."
@@ -111,10 +116,10 @@ def _send(say, text: str, thread_ts: str | None = None) -> None:
         say(text=part, **kwargs)
 
 
-def _reply_in_thread(client, channel: str, thread_ts: str, text: str, say):
+def _reply_in_thread(client, channel: str, thread_ts: str, event, say):
     replies = store.messages("conversations.replies", channel, ts=thread_ts)
-    thread_text = _format_thread(client, replies)
-    _send(say, _reply(text, channel, thread_text=thread_text, client=client), thread_ts=thread_ts)
+    thread_text = _format_thread(client, replies, event["ts"])
+    _send(say, _reply(event, channel, thread_text=thread_text, client=client), thread_ts=thread_ts)
 
 
 def _bot_ids(context) -> set:
@@ -127,15 +132,17 @@ def _bot_ids(context) -> set:
 
 @app.event("app_mention")
 def on_mention(event, say, client):
+    if store.speaker(event, identity)[0] != "human":
+        return
     channel = event["channel"]
     if channel not in config.CHANNELS:
         _send(say, "Ask me in one of the indexed channels.", thread_ts=event["ts"])
         return
     thread_ts = event.get("thread_ts")
     if thread_ts:
-        _reply_in_thread(client, channel, thread_ts, event.get("text", ""), say)
+        _reply_in_thread(client, channel, thread_ts, event, say)
     else:
-        _send(say, _reply(event.get("text", ""), channel, client=client), thread_ts=event["ts"])
+        _send(say, _reply(event, channel, client=client), thread_ts=event["ts"])
 
 
 def _member(client, channel, user):
@@ -158,15 +165,15 @@ def on_message(event, say, client, context):
             store.remove_message(identity["team_id"], channel, event["deleted_ts"])
             return
         message = event["message"] if subtype == "message_changed" else event
-        if store.indexable_message(message, BOT_USER_ID):
-            store.upsert_batch(bot.model, identity["team_id"], channel, [message])
+        if store.indexable_message(message):
+            store.upsert_batch(bot.model, identity, channel, [message])
         elif subtype == "message_changed":
             store.remove_message(identity["team_id"], channel, message["ts"])
         if subtype == "message_changed":
             return
     elif event.get("channel_type") != "im":
         return
-    if event.get("bot_id") or event.get("subtype"):
+    if event.get("subtype") or store.speaker(event, identity)[0] != "human":
         return
     bot_ids = _bot_ids(context)
     user = event.get("user")
@@ -182,7 +189,7 @@ def on_message(event, say, client, context):
     # Direct message -> always answer
     if event.get("channel_type") == "im":
         if len(config.CHANNELS) == 1 and _member(client, config.CHANNELS[0], user):
-            _send(say, _reply(text, config.CHANNELS[0], client=client))
+            _send(say, _reply(event, config.CHANNELS[0], client=client))
         else:
             _send(say, "Ask me in the indexed channel you want to search.")
         return
@@ -191,9 +198,9 @@ def on_message(event, say, client, context):
     thread_ts = event.get("thread_ts")
     if thread_ts:
         replies = list(store.messages("conversations.replies", channel, ts=thread_ts))
-        if any(m.get("user") in bot_ids for m in replies):
-            thread_text = _format_thread(client, replies)
-            _send(say, _reply(text, channel, thread_text=thread_text, client=client), thread_ts=thread_ts)
+        if any(store.speaker(m, identity)[0] == "assistant" for m in replies):
+            thread_text = _format_thread(client, replies, event["ts"])
+            _send(say, _reply(event, channel, thread_text=thread_text, client=client), thread_ts=thread_ts)
 
 
 def main():

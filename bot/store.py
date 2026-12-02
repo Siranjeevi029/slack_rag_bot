@@ -120,14 +120,35 @@ def prepare():
         qdrant("PUT", "/index?wait=true", {"field_name": field, "field_schema": "keyword"})
 
 
-def indexable_message(message, bot_user):
+def indexable_message(message):
     return (
         message.get("type") == "message"
-        and message.get("user") != bot_user
-        and f"<@{bot_user}>" not in message.get("text", "")
         and message.get("subtype") in (None, "file_share", "me_message", "thread_broadcast", "bot_message")
         and bool(message.get("text", "").strip())
     )
+
+
+def speaker(message, identity):
+    user, bot = message.get("user"), message.get("bot_id")
+    if user == identity["user_id"] or (bot and bot == identity.get("bot_id")):
+        return "assistant", identity["user_id"]
+    if bot or message.get("app_id") or message.get("subtype") == "bot_message":
+        return "other_bot", user or bot or message.get("app_id")
+    return ("human" if user else "unknown"), user
+
+
+def speaker_label(role, author):
+    if role == "assistant":
+        return "Slack History Assistant (assistant)"
+    return f"{display_name(author)} ({role.replace('_', ' ')})"
+
+
+def evidence_text(text, role):
+    if role == "assistant":
+        # Old source footers describe a previous answer. This answer gets fresh citations.
+        text = re.sub(r"\s*<https?://[^>|]+/archives/[^>|]+\|(?:source(?: \d+)?|Retrieved Slack thread|Original message)>",
+                      "", text, flags=re.I)
+    return text.strip()
 
 
 def history(channel):
@@ -171,20 +192,23 @@ def lexical(text):
 
 
 @WRITE_LOCK
-def upsert_batch(model, team, channel, batch):
+def upsert_batch(model, identity, channel, batch):
+    team = identity["team_id"]
     ids = [point_id(team, channel, message["ts"]) for message in batch]
-    existing = qdrant("POST", "/points", {"ids": ids, "with_payload": ["revision"], "with_vector": False})
-    revisions = {row["id"]: row["payload"].get("revision", "") for row in existing}
+    existing = qdrant("POST", "/points", {"ids": ids, "with_payload": ["revision", "role", "author"], "with_vector": False})
+    existing = {row["id"]: row["payload"] for row in existing}
     points = []
     for message, ident in zip(batch, ids):
         body = message["text"]
         ts = message["ts"]
         revision = message.get("edited", {}).get("ts", ts)
-        if revisions.get(ident, "") >= revision:
+        role, author = speaker(message, identity)
+        saved = existing.get(ident, {})
+        prior = saved.get("revision", "")
+        if prior > revision or (prior == revision and saved.get("role") == role and saved.get("author") == author):
             continue
         day = datetime.fromtimestamp(float(ts), ZoneInfo("Asia/Kolkata")).date()
-        author = display_name(message.get("user") or message.get("bot_id"))
-        label = f"{day} {author}: "
+        label = f"{day} {speaker_label(role, author)}: "
         passages = [label + part for part in textwrap.wrap(body, width=420, break_long_words=True)]
         vectors = [v.tolist() for v in model.passage_embed(passages, batch_size=8)]
         points.append({
@@ -192,7 +216,7 @@ def upsert_batch(model, team, channel, batch):
             "vector": {"semantic": vectors, "keywords": lexical(label + body)},
             "payload": {
                 "team": team, "channel": channel, "ts": ts,
-                "revision": revision,
+                "revision": revision, "role": role, "author": author,
                 "thread": message.get("thread_ts", ts),
             },
         })
@@ -205,7 +229,8 @@ def remove_message(team, channel, ts):
     qdrant("POST", "/points/delete?wait=true", {"points": [point_id(team, channel, ts)]})
 
 
-def backfill(model, team, channel, bot_user):
+def backfill(model, identity, channel):
+    team = identity["team_id"]
     prepare()
     # Only prune records seen before this scan, after every Slack page succeeds.
     remaining = {}
@@ -222,15 +247,15 @@ def backfill(model, team, channel, bot_user):
     batch = []
     count = 0
     for message in history(channel):
-        if indexable_message(message, bot_user):
+        if indexable_message(message):
             remaining.pop(point_id(team, channel, message["ts"]), None)
             batch.append(message)
         if len(batch) == 16:
-            upsert_batch(model, team, channel, batch)
+            upsert_batch(model, identity, channel, batch)
             count += len(batch)
             batch.clear()
     if batch:
-        upsert_batch(model, team, channel, batch)
+        upsert_batch(model, identity, channel, batch)
         count += len(batch)
     stale_ids = list(remaining)
     for start in range(0, len(stale_ids), 128):
@@ -249,11 +274,14 @@ def channel_filter(team, channel):
     ]}
 
 
-def candidates(model, team, channel, question, limit=8):
+def candidates(model, team, channel, question, limit=8, *, current_ts=None, preferred_role="human"):
     scope = channel_filter(team, channel)
+    if current_ts:
+        scope["must_not"] = [{"has_id": [point_id(team, channel, current_ts)]}]
     dense = next(iter(model.query_embed(question))).tolist()
     searches = [
-        {"using": name, "query": vector, "filter": scope, "limit": limit * 4, "with_payload": True}
+        {"using": name, "query": vector, "filter": search_scope, "limit": limit * 4, "with_payload": True}
+        for search_scope in (scope, {**scope, "must": [*scope["must"], {"key": "role", "match": {"value": preferred_role}}]})
         for name, vector in (("semantic", [dense]), ("keywords", lexical(question)))
     ]
     # Identifiers benefit from exact matches. For prose, prefer semantic similarity
@@ -262,21 +290,25 @@ def candidates(model, team, channel, question, limit=8):
     rankings = qdrant("POST", "/points/query/batch", {"searches": searches})
     scores = {}
     payloads = {}
-    for weight, result in zip(weights, rankings):
+    preferred_scores = {}
+    for idx, result in enumerate(rankings):
+        ranking = scores if idx < 2 else preferred_scores
+        weight = weights[idx % 2]
         for rank, point in enumerate(result["points"], start=1):
             ident = point["id"]
-            scores[ident] = scores.get(ident, 0) + weight / (2 + rank)
+            ranking[ident] = ranking.get(ident, 0) + weight / (2 + rank)
             payloads[ident] = point["payload"]
-    best = sorted(scores, key=lambda ident: (-scores[ident], ident))[:limit]
+    preferred = sorted(preferred_scores, key=lambda ident: (-preferred_scores[ident], ident))[:min(3, limit)]
+    best = list(dict.fromkeys(preferred + sorted(scores, key=lambda ident: (-scores[ident], ident))))[:limit]
     return [payloads[ident] for ident in best]
 
 
-def thread_context(channel, root, wanted, bot_user):
+def thread_context(channel, root, wanted, current_ts):
     parent = previous = None
     follow = False
     selected = {}
     for msg in messages("conversations.replies", channel, ts=root):
-        if not indexable_message(msg, bot_user):
+        if not indexable_message(msg) or msg["ts"] == current_ts:
             continue
         if msg["ts"] == root:
             parent = msg
@@ -291,26 +323,27 @@ def thread_context(channel, root, wanted, bot_user):
     return [selected[ts] for ts in sorted(selected)]
 
 
-def live_evidence(model, team, channel, question, workspace_url, bot_user):
-    hits = candidates(model, team, channel, question)
+def live_evidence(model, identity, channel, question, *, current_ts=None, preferred_role="human"):
+    hits = candidates(model, identity["team_id"], channel, question, current_ts=current_ts, preferred_role=preferred_role)
     threads = {}
     for hit in hits:
         threads.setdefault(hit["thread"], set()).add(hit["ts"])
     evidence = []
     for root, wanted in threads.items():
         try:
-            visible = thread_context(channel, root, wanted, bot_user)
+            visible = thread_context(channel, root, wanted, current_ts)
         except SlackError as error:
             if str(error) in ("thread_not_found", "message_not_found"):
                 continue
             raise
         for msg in visible:
+            role, author = speaker(msg, identity)
             path = "archives/{}/p{}".format(channel, msg["ts"].replace(".", ""))
             evidence.append({
                 "ts": msg["ts"], "thread": root,
-                "author": msg.get("user") or msg.get("bot_id"),
+                "role": role, "author": author,
                 "matched": msg["ts"] in wanted,
-                "text": msg["text"], "url": workspace_url.rstrip("/") + "/" + path,
+                "text": msg["text"], "url": identity["url"].rstrip("/") + "/" + path,
             })
     return evidence
 
@@ -330,12 +363,10 @@ def main():
     identity = slack("auth.test")
     model = load_model()
     if args.command == "backfill":
-        count = backfill(model, identity["team_id"], args.channel, identity["user_id"])
+        count = backfill(model, identity, args.channel)
         print(f"Indexed {count} visible message records from {args.channel}.")
     else:
-        results = live_evidence(
-            model, identity["team_id"], args.channel, args.question, identity["url"], identity["user_id"]
-        )
+        results = live_evidence(model, identity, args.channel, args.question)
         print(json.dumps(results, ensure_ascii=False, indent=2))
 
 
@@ -345,7 +376,7 @@ def sync_configured():
     identity = slack("auth.test")
     model = load_model()
     for channel in config.CHANNELS:
-        count = backfill(model, identity["team_id"], channel, identity["user_id"])
+        count = backfill(model, identity, channel)
         print(f"{channel}: checked {count} visible messages", flush=True)
 
 
