@@ -1,6 +1,6 @@
 # Slack channel history assistant
 
-The bot uses Qdrant BM25 and local CPU embeddings from BGE-small-en-v1.5. It searches within the channel where it was mentioned, reads current messages from Slack and links to its sources. The default answer model is Zyphra ZAYA1-8B. With no model key, the bot returns matching excerpts. To opt into Gemini Flash-Lite, set `LLM_PROVIDER=gemini` and `GEMINI_API_KEY`.
+The bot uses Qdrant BM25 and local CPU embeddings from BGE-small-en-v1.5. It searches within the channel where it was mentioned, reads current messages from Slack and includes Slack source links when the user asks for them. The default answer model is Zyphra ZAYA1-8B. With no model key, the bot returns matching excerpts. To opt into Gemini Flash-Lite, set `LLM_PROVIDER=gemini` and `GEMINI_API_KEY`.
 
 ## Server setup
 

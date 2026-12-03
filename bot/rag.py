@@ -22,6 +22,50 @@ FIRST_POST = re.compile(
     re.I,
 )
 
+MESSAGE_LINK = (r"https?://(?:[\w-]+\.)*slack\.com/(?:archives/[\w-]+/p\d+"
+                r"|client/[\w-]+/[\w-]+/thread/[\w.-]+)(?:\?[^\s<>|)\]]*)?")
+POSTED_LINK = re.compile(rf"<{MESSAGE_LINK}(?:\|[^>]*)?>|\[[^\]\n]*\]\({MESSAGE_LINK}\)|{MESSAGE_LINK}", re.I)
+SOURCE_ID = re.compile(r"\[S(\d+)\]")
+LINK_NOUN = r"(?:links?|urls?|sources?|citations?|permalinks?)"
+
+
+def wants_message_links(question):
+    q = question.lower().replace("’", "'").strip(" \t\r\n?!.")
+    if re.search(r"\b(?:no|without|omit|skip|hide|exclude|(?:don't|do not)(?:\s+\w+){0,3})\s+"
+                 rf"(?:(?:any|the|slack|source|message)\s+)*{LINK_NOUN}\b", q):
+        return False
+    if re.fullmatch(rf"(?:(?:and|please|the|those|their|any)\s+)*{LINK_NOUN}(?:\s+please)?", q):
+        return True
+    return bool(re.search(
+        r"\b(?:cite\b|(?:include|with|give|show|share|send|provide|list|what are|what were)\s+"
+        r"(?:(?:me|us|your|the|a|some|slack|message|original)\s+)*(?:sources?(?!\s+code)|citations?|permalinks?)\b)"
+        r"|\b(?:links?|urls?|permalinks?)\s+(?:me\s+)?(?:to|for|of)\b[^?!\n]{0,100}"
+        r"\b(?:msgs?|messages?|posts?|threads?|discussions?|conversations?|(?:that|those|them)$)\b"
+        r"|\b(?:send|give|show|include|share|provide|with|want|need)\s+(?:(?:me|us|the|a|their|those|slack|source|message|original)\s+)*"
+        r"(?:links?|urls?)(?:\s+please)?$"
+        r"|\b(?:give|send|share|show|list|include|want|need)\b[^?!\n]{0,80}\b(?:slack|msg|message|thread|post|source)\s+links?\b"
+        r"|\b(?:show|share|find|open|take me to|point me to)\s+(?:(?:me|the|that|those|these)\s+)*original\s+(?:messages?|posts?|threads?)\b"
+        r"|\bwhere (?:was|were|did|is)\b[^?!\n]{0,75}\b(?:posted|mentioned|discussed|said|say that|message|thread)\b", q))
+
+
+def render_sources(text, urls):
+    # Only this renderer creates permalinks, using IDs from this request's visible evidence.
+    def verified_link(match):
+        raw = re.search(MESSAGE_LINK, match[0], re.I)[0]
+        for source_id, url in urls.items():
+            if raw == url:
+                return f"[S{source_id}]"
+        return ""
+
+    text = POSTED_LINK.sub(verified_link if urls else "", text)
+    def replace(match):
+        url = urls.get(match[1])
+        return f"<{url}|source {match[1]}>" if url else ""
+    text = SOURCE_ID.sub(replace, text)
+    text = re.sub(r"(?im)^[ \t]*(?:sources?|citations?|references?|retrieved slack thread)\s*:\s*$", "", text)
+    text = re.sub(r"[ \t]+([.,!?])", r"\1", text)
+    return text.strip()
+
 
 def load_prompts():
     parts = re.split(r"^=== (\w+) ===$", config.PROMPT_FILE.read_text(encoding="utf-8"), flags=re.M)
@@ -40,6 +84,7 @@ class RAGBot:
             channel = config.CHANNELS[0]
         if channel not in config.CHANNELS:
             return "Ask me in one of the indexed channels."
+        show_links = wants_message_links(question)
         first_post = FIRST_POST.search(question.strip())
         if first_post:
             msg = store.first_human_message(channel, self.identity["user_id"])
@@ -48,7 +93,9 @@ class RAGBot:
             when = datetime.fromtimestamp(float(msg["ts"]), IST).strftime("%d %b %Y at %H:%M:%S IST")
             author = store.display_name(msg["user"])
             link = self.identity["url"].rstrip("/") + f"/archives/{channel}/p" + msg["ts"].replace(".", "")
-            answer = f"{author} sent the first message I can see in this channel on {when}. <{link}|Original message>"
+            answer = f"{author} sent the first message I can see in this channel on {when}."
+            if show_links:
+                answer += f" <{link}|Original message>"
             if (first_post["verb"] or "").lower() == "tested":
                 return f"If you meant who texted first, {answer} If you meant a test, which one?"
             return answer
@@ -76,11 +123,11 @@ class RAGBot:
             prompt = self.prompts["ANSWER"].format(context=context, question=question, current_datetime=now)
         if preferred == "assistant":
             prompt += ("\nThe user is asking about a prior assistant reply. Answer in first person "
-                       "(for example, 'I said ...') and cite the message you wrote. A human source can "
+                       "(for example, 'I said ...') using the message you wrote. A human source can "
                        "clarify or correct that reply, but cannot establish what you said. If there is "
                        "no relevant assistant reply, say so.")
         try:
-            answer = generate(prompt)
+            answer = generate(prompt, show_links=show_links)
         except (URLError, TimeoutError, ValueError, KeyError, IndexError) as exc:
             logging.warning("Generation unavailable (%s)", type(exc).__name__)
             answer = None
@@ -88,18 +135,15 @@ class RAGBot:
             if not rows:
                 return "The answer model is unavailable and I couldn't find a matching source."
             matches = sorted(rows, key=lambda row: (not row["matched"], row["role"] != preferred))[:4]
-            return "Matching Slack messages:\n" + "\n".join(
-                f"• <{r['url']}|Source> {store.speaker_label(r['role'], r['author'])}: {r['text'][:300]}" for r in matches)
-        def cite(match):
-            n = int(match.group(1))
-            if 1 <= n <= len(rows) and f"[S{n}]" in context:
-                return f"<{rows[n-1]['url']}|source {n}>"
-            return ""
-        answer = re.sub(r"\[S(\d+)\]", cite, answer)
-        if rows and not any(row["url"] in answer for row in rows):
-            best = min(rows, key=lambda row: (not row["matched"], row["role"] != preferred))
-            answer += f"\n<{best['url']}|Retrieved Slack thread>"
-        return answer
+            excerpts = []
+            for row in matches:
+                body = render_sources(row["text"], {})[:300]
+                link = f" <{row['url']}|Source>" if show_links else ""
+                excerpts.append(f"• {store.speaker_label(row['role'], row['author'])}: {body}{link}")
+            return "Matching Slack messages:\n" + "\n".join(excerpts)
+        urls = {str(i): row["url"] for i, row in enumerate(rows, 1)
+                if show_links and f"[S{i}]" in context}
+        return render_sources(answer, urls) or "I couldn't find an answer in the channel history."
 
 
 if __name__ == "__main__":
